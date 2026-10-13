@@ -36,9 +36,9 @@ flowchart TD
         E3[("📅 standing_instructions")] -->|Monthly Auto Generator| E1
     end
 
-    subgraph Notification ["📧 Alerting & Workflow"]
-        C3 -->|"Flagged (Low confidence, Others, obscure UPI)"| F1["📧 Resend API"]
-        F1 -->|HTML Email Alert| F2["📬 User Inbox"]
+    subgraph Notification ["🔔 Alerting & Workflow"]
+        C3 -->|"Flagged (Low confidence, Others, obscure UPI)"| F1["📋 Google Tasks / Resend"]
+        F1 -->|Automated Task / Alert| F2["✅ Google Tasks / Inbox"]
         F2 -->|Click Review Link| G1["⚠️ Conflicts Queue (conflicts.html)"]
         G1 -->|Approve / Edit / Deny| C1
     end
@@ -77,12 +77,12 @@ flowchart TD
 
 ---
 
-### ⚠️ Automated Conflict Detection & Email Review Workflow
+### ⚠️ Automated Conflict Detection & Google Tasks / Review Workflow
 - **Safety Net**: To prevent incorrect category tagging or ambiguous entries, transactions are automatically assigned `status = 'pending_review'` if:
   - Gemini confidence score is below 80% (`ai_confidence < 0.80`).
   - Categorized under generic `"Others"`.
   - Payee handle is obscure (e.g. raw vendor IDs like `SRI SAI DREAM C`).
-- **Instant Email Alerts**: Powered by **Resend API**, an HTML notification email is dispatched immediately upon flagging.
+- **Instant Google Tasks / Email Alerts**: Dispatches a new task directly into Google Tasks with the amount, merchant, flag reason, and direct review link (or fallback to Resend email).
 - **Dedicated Review Web UI**: Users can review pending items on `conflicts.html`, performing one-click **Approve**, **Edit & Approve**, or **Deny/Delete** actions.
 
 ---
@@ -118,7 +118,7 @@ flowchart TD
 - **Backend API**: FastAPI (Python), Async HTTPX
 - **AI / LLM Engine**: Google GenAI SDK (`gemini-flash-latest`)
 - **Database**: Supabase PostgreSQL (SQL triggers, RLS, analytical views)
-- **Notifications**: Resend Email API
+- **Notifications & Workflow**: Google Tasks Webhook, Resend Email API
 - **Mobile Integration**: Apple Shortcuts, Widgy Widget (iOS)
 - **Frontend WebApp**: Mobile-first PWA (HTML5, Vanilla CSS Design System, JavaScript)
 - **Analytics & BI**: Google Looker Studio, Google Sheets Export Pipeline, ChatGPT (MCP Integration)

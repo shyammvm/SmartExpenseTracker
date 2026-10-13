@@ -344,6 +344,38 @@ class ExpenseUpdateInput(BaseModel):
 
 RESEND_API_KEY = os.environ.get("RESEND_API_KEY")
 NOTIFICATION_EMAIL = os.environ.get("NOTIFICATION_EMAIL")
+GOOGLE_TASKS_WEBHOOK_URL = os.environ.get("GOOGLE_TASKS_WEBHOOK_URL")
+
+
+def create_google_task(amount: float, expense: str | None, category: str | None, reason: str | None, raw_text: str | None):
+    url = os.environ.get("GOOGLE_TASKS_WEBHOOK_URL")
+    if not url:
+        return
+
+    title = f"⚠️ Review: ₹{amount:.2f} ({expense or category or 'Expense'})"
+    notes_lines = [
+        f"Amount: ₹{amount:.2f}",
+        f"Merchant / Payee: {expense or 'N/A'}",
+        f"Category: {category or 'Unassigned'}",
+        f"Flag Reason: {reason or 'Needs review'}",
+    ]
+    if raw_text:
+        notes_lines.append(f"Raw text: {raw_text}")
+    notes_lines.append("")
+    notes_lines.append("Review & Approve: https://shyammvm.github.io/SmartExpenseTracker/conflicts.html")
+
+    payload = {
+        "title": title,
+        "notes": "\n".join(notes_lines),
+    }
+
+    try:
+        resp = httpx.post(url, json=payload, follow_redirects=True, timeout=10.0)
+        if resp.status_code >= 400:
+            print(f"Error creating Google Task: {resp.status_code} - {resp.text}")
+    except Exception as e:
+        print(f"Error sending Google Task webhook: {e}")
+
 
 
 def send_conflict_email(amount: float, expense: str | None, category: str | None, reason: str | None, raw_text: str | None):
@@ -692,13 +724,22 @@ def parse_expense(payload: ExpenseInput, _=Depends(verify_secret)):
         insert_result = supabase.table("expenses").insert(row).execute()
 
         if needs_review:
-            send_conflict_email(
-                amount=parsed["amount"],
-                expense=parsed.get("expense"),
-                category=category_name,
-                reason=review_reason,
-                raw_text=payload.text,
-            )
+            if os.environ.get("GOOGLE_TASKS_WEBHOOK_URL"):
+                create_google_task(
+                    amount=parsed["amount"],
+                    expense=parsed.get("expense"),
+                    category=category_name,
+                    reason=review_reason,
+                    raw_text=payload.text,
+                )
+            else:
+                send_conflict_email(
+                    amount=parsed["amount"],
+                    expense=parsed.get("expense"),
+                    category=category_name,
+                    reason=review_reason,
+                    raw_text=payload.text,
+                )
 
         full_parsed = {**EMPTY_PARSED_RESPONSE, **parsed}
 
@@ -850,6 +891,20 @@ def delete_expense(expense_id: str, _=Depends(verify_secret)):
     """Deny / delete an expense record."""
     result = supabase.table("expenses").delete().eq("id", expense_id).execute()
     return {"status": "ok"}
+
+
+@app.post("/test-task")
+def test_task_endpoint(_=Depends(verify_secret)):
+    """Test trigger for Google Tasks webhook."""
+    create_google_task(
+        amount=150.0,
+        expense="Test Merchant / Cafe",
+        category="Others",
+        reason="Test Conflict Verification",
+        raw_text="Paid Rs 150 at Test Cafe via UPI",
+    )
+    return {"status": "ok", "message": "Dispatched test task to Google Tasks webhook"}
+
 
 
 @app.get("/expenses/recent")
