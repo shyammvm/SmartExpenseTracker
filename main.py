@@ -1206,6 +1206,8 @@ def summary_entry_page(_=Depends(verify_secret)):
     credit_spend = 0.0
     daily_spend_map = {}
     category_spend_map = {}
+    today_category_spend_map = {}
+    today_category_count_map = {}
 
     for r in (month_rows.data or []):
         amt = float(r.get("amount") or 0.0)
@@ -1219,7 +1221,11 @@ def summary_entry_page(_=Depends(verify_secret)):
             cc_bill_payment += amt
         else:
             if cat:
-                category_spend_map[cat] = round(category_spend_map.get(cat, 0.0) + amt, 2)
+                cat_clean = cat.strip()
+                category_spend_map[cat_clean] = round(category_spend_map.get(cat_clean, 0.0) + amt, 2)
+                if d_str == str(today):
+                    today_category_spend_map[cat_clean] = round(today_category_spend_map.get(cat_clean, 0.0) + amt, 2)
+                    today_category_count_map[cat_clean] = today_category_count_map.get(cat_clean, 0) + 1
             if ctype == "variable":
                 month_variable += amt
                 if d_str:
@@ -1249,6 +1255,14 @@ def summary_entry_page(_=Depends(verify_secret)):
             "amount": daily_spend_map.get(d_str, 0.0)
         })
 
+    # Helper function to get spend case-insensitively
+    def get_cat_val(mapping, name, default=0.0):
+        name_lower = name.lower()
+        for k, v in mapping.items():
+            if k.lower() == name_lower:
+                return v
+        return default
+
     # Fetch budget totals & key categories for widget indicators
     monthly_income = 0.0
     total_proposed_variable_budget = 0.0
@@ -1256,9 +1270,33 @@ def summary_entry_page(_=Depends(verify_secret)):
     total_budget = month_total
     current_savings = 0.0
     key_categories = {
-        "food": {"name": "Food", "spent": category_spend_map.get("Food", 0.0), "budget": 0.0, "is_over": False, "remaining": 0.0},
-        "grocery": {"name": "Grocery", "spent": category_spend_map.get("Grocery", 0.0), "budget": 0.0, "is_over": False, "remaining": 0.0},
-        "shopping": {"name": "Shopping", "spent": category_spend_map.get("Shopping", 0.0), "budget": 0.0, "is_over": False, "remaining": 0.0},
+        "food": {
+            "name": "Food",
+            "spent": get_cat_val(category_spend_map, "Food", 0.0),
+            "today_spent": get_cat_val(today_category_spend_map, "Food", 0.0),
+            "today_count": int(get_cat_val(today_category_count_map, "Food", 0)),
+            "budget": 0.0,
+            "is_over": False,
+            "remaining": 0.0
+        },
+        "grocery": {
+            "name": "Grocery",
+            "spent": get_cat_val(category_spend_map, "Grocery", 0.0),
+            "today_spent": get_cat_val(today_category_spend_map, "Grocery", 0.0),
+            "today_count": int(get_cat_val(today_category_count_map, "Grocery", 0)),
+            "budget": 0.0,
+            "is_over": False,
+            "remaining": 0.0
+        },
+        "shopping": {
+            "name": "Shopping",
+            "spent": get_cat_val(category_spend_map, "Shopping", 0.0),
+            "today_spent": get_cat_val(today_category_spend_map, "Shopping", 0.0),
+            "today_count": int(get_cat_val(today_category_count_map, "Shopping", 0)),
+            "budget": 0.0,
+            "is_over": False,
+            "remaining": 0.0
+        },
     }
 
     try:
@@ -1286,11 +1324,15 @@ def summary_entry_page(_=Depends(verify_secret)):
         cc_cycle_limit = round(monthly_income * cc_cycle_pct_db / 100, 2) if monthly_income > 0 else total_proposed_variable_budget
 
         for key, cat_name in [("food", "Food"), ("grocery", "Grocery"), ("shopping", "Shopping")]:
-            sp = category_spend_map.get(cat_name, 0.0)
+            sp = get_cat_val(category_spend_map, cat_name, 0.0)
+            today_sp = get_cat_val(today_category_spend_map, cat_name, 0.0)
+            today_cnt = int(get_cat_val(today_category_count_map, cat_name, 0))
             bg = budget_map.get(cat_name.lower(), 0.0)
             key_categories[key] = {
                 "name": cat_name,
                 "spent": round(sp, 2),
+                "today_spent": round(today_sp, 2),
+                "today_count": today_cnt,
                 "budget": round(bg, 2),
                 "is_over": (sp > bg) if bg > 0 else False,
                 "remaining": round(bg - sp, 2)
@@ -1324,6 +1366,9 @@ def summary_entry_page(_=Depends(verify_secret)):
     return {
         "today_total": round(today_total, 2),
         "today_variable_total": round(daily_spend_map.get(str(today), 0.0), 2),
+        "today_food": round(get_cat_val(today_category_spend_map, "Food", 0.0), 2),
+        "today_grocery": round(get_cat_val(today_category_spend_map, "Grocery", 0.0), 2),
+        "today_shopping": round(get_cat_val(today_category_spend_map, "Shopping", 0.0), 2),
         "month_total": month_total,
         "month_fixed_total": round(month_fixed, 2),
         "month_variable_total": round(month_variable, 2),
