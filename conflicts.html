@@ -39,6 +39,26 @@
       <h1 style="font-size:24px;">Conflicts</h1>
     </header>
 
+    <div id="bulkToolbar" class="bulk-toolbar" style="display:none;">
+      <div class="bulk-toolbar-top">
+        <label class="bulk-select-all">
+          <input type="checkbox" id="selectAllConflicts">
+          <span>Select All (<span id="selectedCount">0</span>/<span id="totalConflictsCount">0</span>)</span>
+        </label>
+        <input type="text" id="conflictFilterInput" class="bulk-filter-input" placeholder="Filter merchant, category, reason…">
+      </div>
+      <div class="bulk-toolbar-actions">
+        <select id="bulkCategorySelect" class="bulk-category-select">
+          <option value="">Mass select category…</option>
+        </select>
+        <button type="button" class="btn-approve" id="btnBulkAssignApprove" disabled>Assign &amp; Approve</button>
+        <button type="button" class="btn-edit" id="btnBulkAssignOnly" disabled>Set Category</button>
+        <button type="button" class="btn-approve" id="btnBulkApprove" disabled>Approve Selected</button>
+        <button type="button" class="btn-deny" id="btnBulkDeny" disabled>Deny Selected</button>
+      </div>
+      <div id="bulkStatus" style="font-size:11px;color:var(--ink-faint);display:none;"></div>
+    </div>
+
     <div id="conflictsList">
       <div class="empty-state">Loading pending reviews…</div>
     </div>
@@ -48,32 +68,105 @@
 <script src="config.js"></script>
 <script>
   let availableCategories = [];
+  let pendingItems = [];
+  const selectedIds = new Set();
+  let lastCheckedId = null;
 
   async function fetchCategories() {
     try {
       const data = await apiFetch('/categories');
       availableCategories = data.categories.filter(c => c.is_active).map(c => c.name);
+      populateBulkCategories();
     } catch (e) {
       console.error('Failed to load categories', e);
     }
+  }
+
+  function populateBulkCategories() {
+    const sel = document.getElementById('bulkCategorySelect');
+    if (!sel) return;
+    const prev = sel.value;
+    sel.innerHTML = '<option value="">Mass select category…</option>' +
+      availableCategories.map(c => `<option value="${c}">${c}</option>`).join('');
+    if (prev && availableCategories.includes(prev)) {
+      sel.value = prev;
+    }
+  }
+
+  function getVisibleCards() {
+    return Array.from(document.querySelectorAll('.conflict-card')).filter(c => c.style.display !== 'none');
+  }
+
+  function updateBulkUI() {
+    const allCards = Array.from(document.querySelectorAll('.conflict-card'));
+    const visibleCards = getVisibleCards();
+    const toolbar = document.getElementById('bulkToolbar');
+    if (allCards.length === 0) {
+      toolbar.style.display = 'none';
+      return;
+    }
+    toolbar.style.display = 'flex';
+
+    const totalEl = document.getElementById('totalConflictsCount');
+    const countEl = document.getElementById('selectedCount');
+    const selectAllEl = document.getElementById('selectAllConflicts');
+    const bulkCat = document.getElementById('bulkCategorySelect').value;
+
+    totalEl.textContent = allCards.length;
+    countEl.textContent = selectedIds.size;
+
+    const visibleSelectedCount = visibleCards.filter(c => selectedIds.has(c.dataset.id)).length;
+    selectAllEl.checked = visibleCards.length > 0 && visibleSelectedCount === visibleCards.length;
+    selectAllEl.indeterminate = visibleSelectedCount > 0 && visibleSelectedCount < visibleCards.length;
+
+    const hasSelection = selectedIds.size > 0;
+    document.getElementById('btnBulkApprove').disabled = !hasSelection;
+    document.getElementById('btnBulkDeny').disabled = !hasSelection;
+    document.getElementById('btnBulkAssignApprove').disabled = !(hasSelection && bulkCat);
+    document.getElementById('btnBulkAssignOnly').disabled = !(hasSelection && bulkCat);
+  }
+
+  function setCardSelected(id, checked) {
+    const card = document.getElementById(`card-${id}`);
+    if (!card) return;
+    const cb = card.querySelector('.conflict-checkbox');
+    if (checked) {
+      selectedIds.add(id);
+      card.classList.add('selected');
+    } else {
+      selectedIds.delete(id);
+      card.classList.remove('selected');
+    }
+    if (cb) cb.checked = checked;
   }
 
   function renderCard(item) {
     const card = document.createElement('div');
     card.className = 'conflict-card';
     card.id = `card-${item.id}`;
+    card.dataset.id = item.id;
+    card.dataset.search = [
+      item.expense || '',
+      item.category || '',
+      item.review_reason || '',
+      item.raw_text || '',
+      item.amount != null ? String(item.amount) : ''
+    ].join(' ').toLowerCase();
 
     const reasonText = item.review_reason || (item.category && item.category.toLowerCase().includes('other') ? 'Categorized as Others' : 'Needs Review');
     const descText = item.expense || item.category || 'Expense';
 
     card.innerHTML = `
       <div class="conflict-left-col">
-        <div class="reason-badge">⚠️ ${reasonText}</div>
+        <div class="conflict-top-row">
+          <input type="checkbox" class="conflict-checkbox" aria-label="Select conflict" ${selectedIds.has(item.id) ? 'checked' : ''}>
+          <div class="reason-badge">⚠️ ${reasonText}</div>
+        </div>
         <div class="conflict-header" style="margin-bottom:8px;">
           <div>
             <strong style="font-size:16px;">${descText}</strong>
             <div style="font-size:11px;color:var(--ink-faint);margin-top:2px;">
-              Category: <strong>${item.category || 'Unassigned'}</strong> • ${item.expense_date || 'Today'}
+              Category: <strong class="card-category-label">${item.category || 'Unassigned'}</strong> • ${item.expense_date || 'Today'}
             </div>
           </div>
           <div class="amt">${formatRupees(item.amount)}</div>
@@ -108,7 +201,98 @@
         </div>
       </div>
     `;
+
+    const cb = card.querySelector('.conflict-checkbox');
+    cb.addEventListener('click', (e) => {
+      const visibleCards = getVisibleCards();
+      if (e.shiftKey && lastCheckedId && lastCheckedId !== item.id) {
+        const ids = visibleCards.map(c => c.dataset.id);
+        const start = ids.indexOf(lastCheckedId);
+        const end = ids.indexOf(item.id);
+        if (start !== -1 && end !== -1) {
+          const [lo, hi] = start < end ? [start, end] : [end, start];
+          for (let i = lo; i <= hi; i++) {
+            setCardSelected(ids[i], cb.checked);
+          }
+          lastCheckedId = item.id;
+          updateBulkUI();
+          return;
+        }
+      }
+      setCardSelected(item.id, cb.checked);
+      lastCheckedId = item.id;
+      updateBulkUI();
+    });
+
     return card;
+  }
+
+  function applyFilter() {
+    const q = (document.getElementById('conflictFilterInput').value || '').trim().toLowerCase();
+    document.querySelectorAll('.conflict-card').forEach(card => {
+      const match = !q || (card.dataset.search || '').includes(q);
+      card.style.display = match ? '' : 'none';
+    });
+    updateBulkUI();
+  }
+
+  async function runBulkAction(action, category = null) {
+    const ids = Array.from(selectedIds);
+    if (ids.length === 0) return;
+
+    if (action === 'deny') {
+      if (!confirm(`Are you sure you want to deny and delete ${ids.length} selected expense(s)?`)) return;
+    }
+
+    const statusEl = document.getElementById('bulkStatus');
+    statusEl.style.display = 'block';
+    statusEl.textContent = `Applying ${action} to ${ids.length} item(s)…`;
+
+    try {
+      await apiFetch('/expenses/bulk-review', {
+        method: 'POST',
+        body: JSON.stringify({
+          expense_ids: ids,
+          action: action,
+          category: category
+        })
+      });
+
+      if (action === 'set_category') {
+        ids.forEach(id => {
+          const card = document.getElementById(`card-${id}`);
+          if (card) {
+            const label = card.querySelector('.card-category-label');
+            if (label) label.textContent = category;
+            const editSel = document.getElementById(`edit-cat-${id}`);
+            if (editSel) editSel.value = category;
+            const item = pendingItems.find(p => p.id === id);
+            if (item) item.category = category;
+          }
+        });
+        statusEl.textContent = `Updated category to "${category}" for ${ids.length} item(s).`;
+      } else {
+        ids.forEach(id => {
+          selectedIds.delete(id);
+          const card = document.getElementById(`card-${id}`);
+          if (card) card.remove();
+        });
+        statusEl.textContent = `${action === 'deny' ? 'Deleted' : 'Approved'} ${ids.length} item(s).`;
+        checkEmptyState();
+        updateConflictsBadge();
+      }
+      updateBulkUI();
+    } catch (e) {
+      statusEl.textContent = `Bulk action failed: ${e.message}`;
+    }
+  }
+
+  function checkEmptyState() {
+    const remaining = document.querySelectorAll('.conflict-card').length;
+    if (remaining === 0) {
+      document.getElementById('conflictsList').innerHTML = '<div class="empty-state">No pending conflicts! All expenses are reviewed.</div>';
+      document.getElementById('bulkToolbar').style.display = 'none';
+    }
   }
 
   async function loadPending() {
@@ -116,18 +300,49 @@
     try {
       await fetchCategories();
       const data = await apiFetch('/expenses/pending');
-      if (!data.expenses || data.expenses.length === 0) {
+      pendingItems = data.expenses || [];
+      selectedIds.clear();
+      if (pendingItems.length === 0) {
         listEl.innerHTML = '<div class="empty-state">No pending conflicts! All expenses are reviewed.</div>';
+        document.getElementById('bulkToolbar').style.display = 'none';
         return;
       }
       listEl.innerHTML = '';
-      data.expenses.forEach(item => {
+      pendingItems.forEach(item => {
         listEl.appendChild(renderCard(item));
       });
+      updateBulkUI();
     } catch (e) {
       listEl.innerHTML = `<div class="empty-state">Could not load conflicts: ${e.message}</div>`;
     }
   }
+
+  document.getElementById('selectAllConflicts').addEventListener('change', (e) => {
+    const checked = e.target.checked;
+    getVisibleCards().forEach(card => setCardSelected(card.dataset.id, checked));
+    updateBulkUI();
+  });
+
+  document.getElementById('conflictFilterInput').addEventListener('input', applyFilter);
+  document.getElementById('bulkCategorySelect').addEventListener('change', updateBulkUI);
+
+  document.getElementById('btnBulkAssignApprove').addEventListener('click', () => {
+    const cat = document.getElementById('bulkCategorySelect').value;
+    if (cat) runBulkAction('approve', cat);
+  });
+
+  document.getElementById('btnBulkAssignOnly').addEventListener('click', () => {
+    const cat = document.getElementById('bulkCategorySelect').value;
+    if (cat) runBulkAction('set_category', cat);
+  });
+
+  document.getElementById('btnBulkApprove').addEventListener('click', () => {
+    runBulkAction('approve', null);
+  });
+
+  document.getElementById('btnBulkDeny').addEventListener('click', () => {
+    runBulkAction('deny', null);
+  });
 
   function toggleEdit(id) {
     const panel = document.getElementById(`edit-${id}`);
@@ -180,14 +395,13 @@
   }
 
   function removeCard(id) {
+    selectedIds.delete(id);
     const card = document.getElementById(`card-${id}`);
     if (card) {
       card.remove();
     }
-    const remaining = document.querySelectorAll('.conflict-card').length;
-    if (remaining === 0) {
-      document.getElementById('conflictsList').innerHTML = '<div class="empty-state">No pending conflicts! All expenses are reviewed.</div>';
-    }
+    checkEmptyState();
+    updateBulkUI();
     updateConflictsBadge();
   }
 

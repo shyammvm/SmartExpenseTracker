@@ -666,6 +666,99 @@ select:focus {
   padding: 14px;
   margin-bottom: 16px;
   background: rgba(255, 255, 255, 0.45);
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.conflict-card.selected {
+  border-color: var(--stamp);
+  background: rgba(31, 92, 79, 0.08);
+}
+
+.conflict-top-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.conflict-checkbox {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--stamp);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.conflict-top-row .reason-badge {
+  margin-bottom: 0;
+}
+
+.bulk-toolbar {
+  border: 1.5px dashed var(--paper-line);
+  background: rgba(255, 255, 255, 0.55);
+  padding: 12px;
+  margin-bottom: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.bulk-toolbar-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.bulk-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  user-select: none;
+}
+
+.bulk-select-all input {
+  width: 17px;
+  height: 17px;
+  accent-color: var(--stamp);
+  cursor: pointer;
+}
+
+.bulk-filter-input {
+  flex: 1 1 200px;
+  max-width: 300px;
+  font-family: 'Space Mono', monospace;
+  font-size: 12px;
+  padding: 6px 10px;
+  border: 1.5px solid var(--paper-line);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.bulk-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.bulk-category-select {
+  flex: 1 1 180px;
+  font-family: 'Space Mono', monospace;
+  font-size: 12px;
+  padding: 7px 10px;
+  border: 1.5px solid var(--paper-line);
+  background: var(--paper);
+  color: var(--ink);
+}
+
+.bulk-toolbar-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .conflict-header {
@@ -2962,9 +3055,15 @@ html.theme-dark .savings-callout {
 }
 
 html.theme-dark .conflict-card,
-html.theme-dark .instruction-card {
+html.theme-dark .instruction-card,
+html.theme-dark .bulk-toolbar {
   background: #1D211F;
   border-color: var(--paper-line);
+}
+
+html.theme-dark .conflict-card.selected {
+  border-color: var(--stamp);
+  background: rgba(58, 160, 134, 0.12);
 }
 
 html.theme-dark .history-row {

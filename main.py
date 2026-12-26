@@ -72,6 +72,7 @@ app.add_middleware(
 class ExpenseInput(BaseModel):
     text: str
     source: str = "manual"  # "manual" | "bank_sms"
+    dry_run: bool = False
 
 
 class ManualExpenseInput(BaseModel):
@@ -332,6 +333,12 @@ class ExpenseReviewInput(BaseModel):
     status: str = "approved"
 
 
+class BulkExpenseReviewInput(BaseModel):
+    expense_ids: list[str]
+    action: str = "approve"  # "approve" | "set_category" | "deny"
+    category: str | None = None
+
+
 class ExpenseUpdateInput(BaseModel):
     amount: float | None = None
     expense: str | None = None
@@ -347,11 +354,25 @@ NOTIFICATION_EMAIL = os.environ.get("NOTIFICATION_EMAIL")
 GOOGLE_TASKS_WEBHOOK_URL = os.environ.get("GOOGLE_TASKS_WEBHOOK_URL")
 
 
-def create_google_task(amount: float, expense: str | None, category: str | None, reason: str | None, raw_text: str | None):
+def _post_google_task(title: str, notes: str):
     url = os.environ.get("GOOGLE_TASKS_WEBHOOK_URL")
     if not url:
         return
 
+    payload = {
+        "title": title,
+        "notes": notes,
+    }
+
+    try:
+        resp = httpx.post(url, json=payload, follow_redirects=True, timeout=10.0)
+        if resp.status_code >= 400:
+            print(f"Error creating Google Task: {resp.status_code} - {resp.text}")
+    except Exception as e:
+        print(f"Error sending Google Task webhook: {e}")
+
+
+def create_google_task(amount: float, expense: str | None, category: str | None, reason: str | None, raw_text: str | None):
     title = f"⚠️ Review: ₹{amount:.2f} ({expense or category or 'Expense'})"
     notes_lines = [
         f"Amount: ₹{amount:.2f}",
@@ -363,18 +384,37 @@ def create_google_task(amount: float, expense: str | None, category: str | None,
         notes_lines.append(f"Raw text: {raw_text}")
     notes_lines.append("")
     notes_lines.append("Review & Approve: https://shyammvm.github.io/SmartExpenseTracker/conflicts.html")
+    _post_google_task(title, "\n".join(notes_lines))
 
-    payload = {
-        "title": title,
-        "notes": "\n".join(notes_lines),
-    }
 
-    try:
-        resp = httpx.post(url, json=payload, follow_redirects=True, timeout=10.0)
-        if resp.status_code >= 400:
-            print(f"Error creating Google Task: {resp.status_code} - {resp.text}")
-    except Exception as e:
-        print(f"Error sending Google Task webhook: {e}")
+def create_google_task_failure(
+    error_msg: str,
+    raw_text: str | None = None,
+    amount: float | None = None,
+    expense: str | None = None,
+    category: str | None = None,
+    source: str | None = None,
+):
+    if amount is not None:
+        title = f"❌ Failed Expense: ₹{amount:.2f} ({expense or category or 'Expense'})"
+    else:
+        title = f"❌ Failed Expense Recording ({source or 'unknown'})"
+
+    notes_lines = [
+        f"Error: {error_msg}",
+        f"Source: {source or 'N/A'}",
+    ]
+    if amount is not None:
+        notes_lines.append(f"Amount: ₹{amount:.2f}")
+    if expense:
+        notes_lines.append(f"Merchant / Payee: {expense}")
+    if category:
+        notes_lines.append(f"Category: {category}")
+    if raw_text:
+        notes_lines.append(f"Raw text: {raw_text}")
+    notes_lines.append("")
+    notes_lines.append("Log manually: https://shyammvm.github.io/SmartExpenseTracker/index.html")
+    _post_google_task(title, "\n".join(notes_lines))
 
 
 
@@ -576,11 +616,60 @@ def fallback_shortcut_parser(text: str, category_names: list[str]) -> dict | Non
     }
 
 
+def _normalize_text(value: str | None) -> str:
+    return " ".join((value or "").strip().lower().split())
+
+
+def find_duplicate_for_parsed(
+    amount: float,
+    expense_type: str,
+    expense_name: str | None,
+    category_name: str | None,
+    raw_text: str | None,
+    expense_date: str,
+) -> tuple[str | None, dict | None]:
+    """Detect exact SMS/webhook retries or near-duplicate expenses on the same date.
+    Returns ('exact', row), ('near', row), or (None, None).
+    """
+    candidates = (
+        supabase.table("expenses")
+        .select("*")
+        .eq("expense_date", expense_date)
+        .eq("amount", round(float(amount), 2))
+        .eq("expense_type", expense_type)
+        .order("created_at", desc=True)
+        .limit(10)
+        .execute()
+    )
+    rows = candidates.data or []
+    if not rows:
+        return None, None
+
+    norm_raw = _normalize_text(raw_text)
+    if norm_raw:
+        for row in rows:
+            if _normalize_text(row.get("raw_text")) == norm_raw:
+                return "exact", row
+
+    norm_exp = _normalize_text(expense_name)
+    norm_cat = _normalize_text(category_name)
+    for row in rows:
+        row_exp = _normalize_text(row.get("expense"))
+        row_cat = _normalize_text(row.get("category"))
+        if norm_exp and row_exp and (norm_exp in row_exp or row_exp in norm_exp):
+            return "near", row
+        if not norm_exp and not row_exp and norm_cat and row_cat == norm_cat:
+            return "near", row
+
+    return None, None
+
+
 @app.post("/parse-expense")
 def parse_expense(payload: ExpenseInput, _=Depends(verify_secret)):
+    parsed = None
+    category_name = None
     try:
         category_names = get_category_names()
-        parsed = None
         try:
             parsed = parse_with_gemini(payload.text, category_names)
         except Exception as ge:
@@ -592,9 +681,16 @@ def parse_expense(payload: ExpenseInput, _=Depends(verify_secret)):
                 parsed = fallback
 
         if not isinstance(parsed, dict) or parsed.get("amount") is None:
+            err_msg = "Text did not appear to describe an outgoing expense"
+            if not payload.dry_run:
+                create_google_task_failure(
+                    error_msg=err_msg,
+                    raw_text=payload.text,
+                    source=payload.source,
+                )
             return {
                 "status": "error",
-                "error": "Text did not appear to describe an outgoing expense",
+                "error": err_msg,
                 "parsed": {**EMPTY_PARSED_RESPONSE, **(parsed if isinstance(parsed, dict) else {})},
                 "needs_review": False,
                 "inserted": None,
@@ -706,6 +802,44 @@ def parse_expense(payload: ExpenseInput, _=Depends(verify_secret)):
         else:
             override_source = payload.source
 
+        if payload.dry_run:
+            full_parsed = {**EMPTY_PARSED_RESPONSE, **parsed, "category": category_name}
+            return {
+                "status": "ok",
+                "error": None,
+                "parsed": full_parsed,
+                "needs_review": needs_review,
+                "inserted": None,
+                "dry_run": True,
+            }
+
+        today_str = str(get_ist_today())
+
+        # Check for exact retry or near-duplicate before inserting
+        dup_kind, dup_row = find_duplicate_for_parsed(
+            amount=parsed_amount,
+            expense_type=parsed_type,
+            expense_name=parsed_expense_name,
+            category_name=category_name,
+            raw_text=payload.text,
+            expense_date=today_str,
+        )
+        if dup_kind == "exact" and dup_row:
+            full_parsed = {**EMPTY_PARSED_RESPONSE, **parsed}
+            return {
+                "status": "ok",
+                "error": None,
+                "parsed": full_parsed,
+                "needs_review": False,
+                "duplicate_skipped": True,
+                "inserted": dup_row,
+            }
+        if dup_kind == "near" and dup_row:
+            dup_label = dup_row.get("expense") or dup_row.get("category") or "Expense"
+            needs_review = True
+            status = "pending_review"
+            review_reason = f"Possible duplicate of ₹{float(parsed_amount):.2f} ({dup_label}) logged today"
+
         row = {
             "amount": parsed["amount"],
             "expense": parsed.get("expense"),
@@ -715,7 +849,7 @@ def parse_expense(payload: ExpenseInput, _=Depends(verify_secret)):
             "raw_text": payload.text,
             "expense_type": parsed_type,
             "ai_confidence": parsed.get("confidence"),
-            "expense_date": str(get_ist_today()),
+            "expense_date": today_str,
             "status": status,
             "needs_review": needs_review,
             "review_reason": review_reason,
@@ -753,6 +887,15 @@ def parse_expense(payload: ExpenseInput, _=Depends(verify_secret)):
 
     except HTTPException as he:
         error_msg = he.detail if isinstance(he.detail, str) else str(he.detail)
+        if not payload.dry_run:
+            create_google_task_failure(
+                error_msg=error_msg,
+                raw_text=payload.text,
+                amount=parsed.get("amount") if isinstance(parsed, dict) else None,
+                expense=parsed.get("expense") if isinstance(parsed, dict) else None,
+                category=category_name,
+                source=payload.source,
+            )
         return {
             "status": "error",
             "error": error_msg,
@@ -761,6 +904,15 @@ def parse_expense(payload: ExpenseInput, _=Depends(verify_secret)):
             "inserted": None,
         }
     except Exception as exc:
+        if not payload.dry_run:
+            create_google_task_failure(
+                error_msg=str(exc),
+                raw_text=payload.text,
+                amount=parsed.get("amount") if isinstance(parsed, dict) else None,
+                expense=parsed.get("expense") if isinstance(parsed, dict) else None,
+                category=category_name,
+                source=payload.source,
+            )
         return {
             "status": "error",
             "error": str(exc),
@@ -781,10 +933,9 @@ def check_duplicate_expense(
     check_date = (expense_date or str(get_ist_today())).strip()
     query = (
         supabase.table("expenses_flat")
-        .select("id, amount, expense, category, expense_date, created_at, source")
+        .select("id, amount, expense, category, expense_date, created_at, source, status")
         .eq("expense_date", check_date)
         .eq("amount", round(amount, 2))
-        .neq("status", "pending_review")
         .order("created_at", desc=True)
         .limit(5)
     )
@@ -810,36 +961,54 @@ def check_duplicate_expense(
 def add_expense(payload: ManualExpenseInput, _=Depends(verify_secret)):
     """Direct insert for structured manual entry from the web form -- no AI
     call, since the user already picked the exact amount and category."""
+    try:
+        cat_result = (
+            supabase.table("categories")
+            .select("name")
+            .ilike("name", payload.category)
+            .limit(1)
+            .execute()
+        )
+        if not cat_result.data:
+            raise HTTPException(status_code=422, detail=f"Unknown category: {payload.category}")
+        category_name = cat_result.data[0]["name"]
 
-    cat_result = (
-        supabase.table("categories")
-        .select("name")
-        .ilike("name", payload.category)
-        .limit(1)
-        .execute()
-    )
-    if not cat_result.data:
-        raise HTTPException(status_code=422, detail=f"Unknown category: {payload.category}")
-    category_name = cat_result.data[0]["name"]
+        exp_type = (payload.expense_type or "debit").lower()
+        if exp_type not in ("debit", "credit"):
+            exp_type = "debit"
 
-    exp_type = (payload.expense_type or "debit").lower()
-    if exp_type not in ("debit", "credit"):
-        exp_type = "debit"
+        row = {
+            "amount": payload.amount,
+            "expense": payload.expense,
+            "category": category_name,
+            "note": payload.note,
+            "source": "manual",
+            "expense_type": exp_type,
+            "expense_date": payload.expense_date or str(get_ist_today()),
+            "status": "approved",
+            "needs_review": False,
+        }
 
-    row = {
-        "amount": payload.amount,
-        "expense": payload.expense,
-        "category": category_name,
-        "note": payload.note,
-        "source": "manual",
-        "expense_type": exp_type,
-        "expense_date": payload.expense_date or str(get_ist_today()),
-        "status": "approved",
-        "needs_review": False,
-    }
-
-    insert_result = supabase.table("expenses").insert(row).execute()
-    return {"status": "ok", "inserted": insert_result.data[0] if insert_result.data else None}
+        insert_result = supabase.table("expenses").insert(row).execute()
+        return {"status": "ok", "inserted": insert_result.data[0] if insert_result.data else None}
+    except HTTPException as he:
+        create_google_task_failure(
+            error_msg=he.detail if isinstance(he.detail, str) else str(he.detail),
+            amount=payload.amount,
+            expense=payload.expense,
+            category=payload.category,
+            source="manual",
+        )
+        raise
+    except Exception as exc:
+        create_google_task_failure(
+            error_msg=str(exc),
+            amount=payload.amount,
+            expense=payload.expense,
+            category=payload.category,
+            source="manual",
+        )
+        raise HTTPException(status_code=500, detail=f"Failed to record expense: {exc}")
 
 
 @app.get("/expenses/pending")
@@ -884,6 +1053,51 @@ def review_expense(expense_id: str, payload: ExpenseReviewInput, _=Depends(verif
     if not result.data:
         raise HTTPException(status_code=404, detail="Expense not found")
     return {"status": "ok", "updated": result.data[0]}
+
+
+@app.post("/expenses/bulk-review")
+def bulk_review_expenses(payload: BulkExpenseReviewInput, _=Depends(verify_secret)):
+    """Bulk approve, assign category, or deny multiple pending expenses."""
+    ids = [eid for eid in payload.expense_ids if eid]
+    if not ids:
+        raise HTTPException(status_code=422, detail="No expense_ids provided")
+
+    action = (payload.action or "approve").lower()
+    if action not in ("approve", "set_category", "deny"):
+        raise HTTPException(status_code=422, detail=f"Unsupported bulk action: {payload.action}")
+
+    if action == "deny":
+        supabase.table("expenses").delete().in_("id", ids).execute()
+        return {"status": "ok", "action": "deny", "count": len(ids)}
+
+    updates: dict = {}
+    if payload.category:
+        cat_result = (
+            supabase.table("categories")
+            .select("name")
+            .ilike("name", payload.category)
+            .limit(1)
+            .execute()
+        )
+        if not cat_result.data:
+            raise HTTPException(status_code=422, detail=f"Unknown category: {payload.category}")
+        updates["category"] = cat_result.data[0]["name"]
+
+    if action == "set_category" and "category" not in updates:
+        raise HTTPException(status_code=422, detail="Category is required for set_category action")
+
+    if action == "approve":
+        updates["status"] = "approved"
+        updates["needs_review"] = False
+        updates["review_reason"] = None
+
+    result = supabase.table("expenses").update(updates).in_("id", ids).execute()
+    return {
+        "status": "ok",
+        "action": action,
+        "count": len(result.data) if result.data else len(ids),
+        "updated": result.data or [],
+    }
 
 
 @app.delete("/expenses/{expense_id}")

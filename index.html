@@ -311,12 +311,13 @@
     if (!isAiPanelOpen) toggleAiPanel(true);
   });
 
-  async function callAiParser(text) {
+  async function callAiParser(text, dryRun = false) {
     return await apiFetch('/parse-expense', {
       method: 'POST',
       body: JSON.stringify({
         text: text,
-        source: 'ai_parsed'
+        source: 'ai_parsed',
+        dry_run: dryRun
       })
     });
   }
@@ -356,7 +357,7 @@
     aiQuickStatusEl.textContent = 'Parsing with Gemini…';
 
     try {
-      const res = await callAiParser(text);
+      const res = await callAiParser(text, true);
       if (res.status === 'ok' && res.parsed && res.parsed.amount) {
         applyParsedToForm(res.parsed);
         aiQuickStatusEl.textContent = `Parsed: ₹${res.parsed.amount} (${res.parsed.category || ''})`;
@@ -384,15 +385,24 @@
     aiQuickStatusEl.textContent = 'Stamping with Gemini…';
 
     try {
-      const res = await callAiParser(text);
+      const res = await callAiParser(text, false);
       if (res.status === 'ok' && res.parsed && res.parsed.amount) {
         const amt = parseFloat(res.parsed.amount);
         const cat = res.parsed.category || 'Others';
         const expDesc = res.parsed.expense || text;
+        if (res.duplicate_skipped) {
+          aiQuickInputEl.value = '';
+          aiQuickStatusEl.textContent = `Duplicate skipped: ₹${amt} already logged today`;
+          toggleAiPanel(false);
+          return;
+        }
         addTapeRow(amt, cat, expDesc);
         aiQuickInputEl.value = '';
-        aiQuickStatusEl.textContent = `Stamped ₹${amt}!`;
+        aiQuickStatusEl.textContent = res.needs_review
+          ? `Flagged ₹${amt} for review (Conflicts)`
+          : `Stamped ₹${amt}!`;
         loadSummary();
+        updateConflictsBadge();
         toggleAiPanel(false);
       } else {
         aiQuickStatusEl.textContent = res.error || 'Could not parse amount';
@@ -499,7 +509,8 @@
     const dupMatches = await checkDuplicate(amount, dateEl.value, expenseEl.value);
     if (dupMatches && dupMatches.length > 0) {
       const dup = dupMatches[0];
-      duplicateAlertMsgEl.textContent = `An expense of ₹${dup.amount} (${dup.expense || dup.category}) was already logged for ${dateEl.value}.`;
+      const pendingNote = dup.status === 'pending_review' ? ' (currently pending review)' : '';
+      duplicateAlertMsgEl.textContent = `An expense of ₹${dup.amount} (${dup.expense || dup.category}) was already logged for ${dateEl.value}${pendingNote}.`;
       duplicateAlertEl.style.display = 'block';
       pendingSubmission = payload;
       return;
